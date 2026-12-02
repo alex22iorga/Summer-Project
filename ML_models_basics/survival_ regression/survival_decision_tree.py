@@ -1,0 +1,221 @@
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeRegressor
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import cross_val_score
+from sklearn.model_selection import ShuffleSplit
+from lifelines import KaplanMeierFitter
+from pathlib import Path
+
+
+import sys
+import os
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
+
+from V11_ML_data import data_cleaned
+
+data_cleaned = data_cleaned.copy()
+
+
+# Keep just patients that were at least 5 years in the study
+data_cleaned = data_cleaned[data_cleaned["Year of diagnosis"] < 2018]
+
+
+# Select the prediction target
+def get_groups_survival_months(row):
+    return (row["Survival months"] // 12) + 1
+
+
+data_cleaned["Survival months grouped"] = data_cleaned.apply(
+    get_groups_survival_months, axis=1
+)
+data_cleaned = data_cleaned.drop(columns=["Survival months"])
+y = data_cleaned["Survival months grouped"]
+
+
+# Choosing features
+X = data_cleaned.drop(columns=["Survival months grouped"])
+
+
+# Divide data into training and validation subsets
+X_train_full, X_valid_full, y_train, y_valid = train_test_split(
+    X, y, train_size=0.8, test_size=0.2, random_state=0
+)
+
+# Select categorical columns
+categorical_cols = [
+    cname for cname in X_train_full.columns if X_train_full[cname].dtype == "object"
+]
+
+# Select numerical columns
+numerical_cols = [
+    cname
+    for cname in X_train_full.columns
+    if X_train_full[cname].dtype in ["int64", "float64"]
+]
+
+
+# Keep selected columns only
+my_cols = categorical_cols + numerical_cols
+X_train = X_train_full[my_cols].copy()
+X_valid = X_valid_full[my_cols].copy()
+
+
+# Select year of diagnosis column - we will add it to X for keplan meier
+year_of_diagnosis_valid = X_valid["Year of diagnosis"]
+year_of_diagnosis_train = X_train["Year of diagnosis"]
+
+
+# Drop the column from everywhere
+X_train = X_train.drop(columns=["Year of diagnosis"])
+X_valid = X_valid.drop(columns=["Year of diagnosis"])
+numerical_cols = [col for col in numerical_cols if col != "Year of diagnosis"]
+
+
+# Preprocessing for numerical data
+numerical_transformer = SimpleImputer(strategy="constant")
+
+
+# Preprocessing for categorical data
+categorical_transformer = Pipeline(
+    steps=[
+        ("imputer", SimpleImputer(strategy="most_frequent")),
+        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+    ]
+)
+
+# Bundle preprocessing for numerical and categorical data
+preprocessor = ColumnTransformer(
+    transformers=[
+        ("num", numerical_transformer, numerical_cols),
+        ("cat", categorical_transformer, categorical_cols),
+    ]
+)
+
+
+# Defining the model
+model = DecisionTreeRegressor(max_depth=15, random_state=0)
+
+
+# Bundle preprocessing and modeling code in a pipeline
+my_pipeline = Pipeline(steps=[("preprocessor", preprocessor), ("model", model)])
+
+
+# Preprocessing of training data, fit model
+my_pipeline.fit(X_train, y_train)
+
+
+# Preprocessing of validation data, get predictions
+preds = my_pipeline.predict(X_valid)
+
+
+# Save the y_valid and preds in the csv
+# 1) Point at ML_models_basics/csv_documents
+base_folder = Path(__file__).resolve().parents[1]
+csv_folder = base_folder / "csv_documents"
+csv_folder.mkdir(exist_ok=True)
+
+# 2) Build your results DataFrame
+df_results = pd.DataFrame({"y_valid": y_valid, "preds": preds})
+
+# 3) Save with distinct names
+csv_path = csv_folder / "survival_regression_decision_tree.csv"
+df_results.to_csv(csv_path, index=False)
+
+
+# Evaluate the model with MAE
+MAE_score = mean_absolute_error(y_valid, preds)
+print("MAE:", MAE_score)
+
+
+# Evaluate the model with MSE
+MSE_score = mean_squared_error(y_valid, preds)
+print("MSE:", MSE_score)
+
+
+# Evaluate the model with RMSE
+RMSE_score = np.sqrt(MSE_score)
+print("RMSE:", RMSE_score)
+
+
+# Evaluate the model with r^2 score
+R2_score = r2_score(y_valid, preds)
+print("R2:", R2_score)
+
+
+# Evaluate the model with Cross-validation
+# We create shuffled splits to get constant different results
+cv_shuffle = ShuffleSplit(n_splits=15, test_size=0.2)  # 20% validation fold each split
+# Multiply by -1 since sklearn calculates *negative* MAE
+CROSS_VALID_scores = -1 * cross_val_score(
+    my_pipeline, X, y, cv=cv_shuffle, scoring="neg_mean_absolute_error", n_jobs=-1
+)
+print("MAE scores for each CV split:", CROSS_VALID_scores)
+print("Mean MAE score using Cross-validation:", CROSS_VALID_scores.mean())
+
+
+# Check for underfitting and overfitting
+# Predict on training set
+train_preds = my_pipeline.predict(X_train)
+train_mae = mean_absolute_error(y_train, train_preds)
+print(
+    "Check for under/overfitting: (MAE_training) / (MAE_validation) = ",
+    train_mae / MAE_score,
+)
+
+
+# Survival Analysis
+kmf_actual = KaplanMeierFitter()
+kmf_pred = KaplanMeierFitter()
+
+# Add year of diagnosis
+X_valid["Year of diagnosis"] = year_of_diagnosis_valid
+
+# Analysis windows: (max diagnosis year, survival horizon)
+time_horizons = {
+    "5-year Survival": (2017, 5),
+    "10-year Survival": (2012, 10),
+    "15-year Survival": (2007, 15),
+}
+
+for title, (max_year, horizon) in time_horizons.items():
+    # Mask for validation subset only
+    mask = X_valid["Year of diagnosis"] <= max_year
+
+    # Filter y_valid and preds accordingly
+    y_actual_sub = y_valid[mask].copy()
+    y_pred_sub = preds[mask].copy()
+
+    # Create durations in years (cap at horizon)
+    durations_actual = np.minimum(y_actual_sub, horizon)
+    durations_pred = np.minimum(y_pred_sub, horizon)
+
+    # CENSORING: Event observed only if death occurred before horizon
+    event_actual = (y_actual_sub < horizon).astype(int)
+    event_pred = (y_pred_sub < horizon).astype(int)
+
+    # Fit KM curves
+    kmf_actual.fit(
+        durations=durations_actual, event_observed=event_actual, label="Actual"
+    )
+    kmf_pred.fit(durations=durations_pred, event_observed=event_pred, label="Predicted")
+
+    # Plot
+    plt.figure(figsize=(7, 5))
+    kmf_actual.plot_survival_function(ci_show=False, color="blue")
+    kmf_pred.plot_survival_function(ci_show=False, color="orange")
+    plt.axvline(horizon, color="red", linestyle="--", alpha=0.7)
+    plt.xlim(0, horizon)
+    plt.ylim(0, 1)
+    plt.xlabel("Years since diagnosis")
+    plt.ylabel("Survival probability")
+    plt.title(f"Kaplan–Meier {title} (Diagnosis ≤ {max_year})")
+    plt.legend()
+    plt.show()
